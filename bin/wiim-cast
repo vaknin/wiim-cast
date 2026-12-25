@@ -126,8 +126,8 @@ PLAYER_LEAD = 15
 # from RESUME_SETTLE (s) after the resume, and resamples the rest away at RESYNC_RATE. The
 # loss and what the delay is below the target are made up by sending the amp's resume up to
 # RESUME_HOLD later than the player's: sound starts that much after the press, with no gap.
-# Sound within WAKE_GRACE of a pause is the paused player's tail, not other audio waking the
-# amp: it goes to the amp, which plays it after the resume. Brave does not cork its stream on
+# Keep up to PAUSE_TAIL ms of queued audio during WAKE_GRACE. More means sound is still
+# flowing: wake the amp before its buffer grows by the whole grace period. Brave does not cork its stream on
 # pause, so what it had queued still arrives; dropped, each pause cost that much (~100 ms) of
 # sound Brave counts as heard, and the sound ran ahead of the picture (30 Nov). The amp
 # restarts at DELAY_DRY once its buffer has run dry. All in ms but PAUSE_MAX, WAKE_GRACE and
@@ -142,6 +142,8 @@ RESUME_HOLD = 200
 CURPOS_JUMP = 50
 RESUME_SETTLE = 0.3
 WAKE_GRACE = 0.5
+NORMAL_TAIL = 100  # ms of audio Brave normally sends after pause
+PAUSE_TAIL = 150  # wake early if audio keeps coming
 DELAY_DRY = 565
 # The wiim sink lost (pw-loopback killed): a player that paused within this (s) is played again.
 PLAY_BACK = 3
@@ -168,6 +170,13 @@ SINC_HALF = 16
 # is faded out and in over FADE frames (5 ms), not cut mid-wave: a cut is a click. The pump
 # holds FADE frames back for it, which CURPOS_LAG includes.
 FADE = 240
+# The pump gets sound every ~21 ms. A gap of more than STALL ms (laptop out of memory, sink lost)
+# may run the amp dry; the backlog then lands behind the restart and really adds delay, and
+# frames the capture lost put FEED.lead off. 25 Dec: ~9 s of this left ~3.9 s in the amp, and
+# taken for a curpos jump it stayed there for over an hour, logged as 700. So nothing is
+# measured during a stall, and after it the measure is anchored anew and the delay corrected
+# as at a start.
+STALL = 200
 
 
 def run(*cmd, check=True, timeout=None):
@@ -526,7 +535,8 @@ class Feed:
         self.sent = 0      # frames passed on
         self.adjust = 0    # frames to drop (> 0), or of silence to add (< 0)
         self.idle = False  # the amp is paused: silence is dropped, other sound wakes it
-        self.wake_at = 0   # sound before this is the paused player's tail: dropped too
+        self.wake_at = 0
+        self.pause_sent = 0  # encoder frame count when the amp was asked to pause
         self.wake = None   # what other sound calls while idle
         self.pad = 0       # frames of silence to send first once sending starts again
         self.stretch = 0   # frames to take out (> 0) or put in (< 0) by resampling, unheard
@@ -535,6 +545,21 @@ class Feed:
         # The sink runs on the system clock, so the capture's frame count less the time (ms) has
         # a fixed upper bound: its running max (per capture) is when the sink made the frames.
         self.lead = None
+        self.read_at = None  # when (ms) the pump last got frames
+        self.stalls = 0      # gaps of more than STALL ms between those
+
+    def reading(self, now):
+        """The pump got frames at now (ms)."""
+        if self.read_at is not None and now - self.read_at > STALL:
+            self.lead = None
+            self.stalls += 1
+        self.read_at = now
+
+    def tail_ms(self):
+        return (self.sent - self.pause_sent) / 48
+
+    def keeping_tail(self):
+        return time.monotonic() < self.wake_at and self.tail_ms() < PAUSE_TAIL
 
 
 FEED = Feed()
@@ -655,7 +680,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             FEED.conn += 1
             conn = FEED.conn
             FEED.sent = FEED.adjust = FEED.pad = FEED.stretch = FEED.got = 0
-            FEED.lead = None
+            FEED.lead = FEED.read_at = None
             FEED.idle = False
         # Two ffmpegs with the pump between them: it works on PCM, where frames can be dropped
         # or added; FLAC because it has no length (a WAV header ends after ~6 h).
@@ -697,7 +722,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     send(line.splice())
                     cut_off = True
 
-            read = 0  # frames from the current capture
+            read = 0  # frames captured, over all captures: FEED.got, before they are dealt with
             try:
                 while FEED.conn == conn:
                     data = caps[-1].stdout.read1(16384)
@@ -714,9 +739,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         else:
                             return
                         caps.append(capture())
-                        read = 0
                         FEED.lead = None
                         continue
+                    FEED.reading(now)
                     data = rest + data
                     cut = len(data) - len(data) % 4  # whole frames only
                     chunk, rest = data[:cut], data[cut:]
@@ -739,7 +764,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             if chunk.count(0) == len(chunk):
                                 splice()
                                 continue
-                            if time.monotonic() < FEED.wake_at:
+                            if FEED.keeping_tail():
                                 end = len(chunk.rstrip(b"\0"))
                                 line.push(chunk[:end + -end % 4])
                                 cut_off = False
@@ -844,10 +869,15 @@ class Servo:
         self.lost = 0         # polls in a row whose curpos made no sense
         self.conn = 0
         self.window = collections.deque(maxlen=8)
-        self.cut = False      # the start's hard cut made (per stream)
+        self.window_start = 0
+        self.started = False  # startup adjustment decided for this connection
+        self.stalls = 0       # FEED.stalls dealt with
+        self.next_summary = 0
+        self.rebases = 0
         self.base = 0         # ms the amp's curpos jumped, all told (per stream)
         self.last = None      # the last measured delay, ms
         self.reported = None
+        self.resume_excess = 0  # ms of extra audio sent while the amp was paused
         self.hold = 0         # ms the amp's next resume waits
         self.paused_at = 0
         self.stale = False    # seeked while paused: the amp's buffer is from before
@@ -876,9 +906,13 @@ class Servo:
             self.hold = min(RESUME_HOLD, max(0, get_delay() - left))
             with FEED.lock:
                 self.paused_at = time.monotonic()  # before idle: poll() reads both unlocked
+                FEED.pause_sent = FEED.sent
                 FEED.idle = True
                 FEED.wake_at = time.monotonic() + WAKE_GRACE
-                FEED.stretch = 0  # the delay is measured anew after the resume
+                # A second pause may interrupt recovery or precede the first
+                # measurement. Keep the outstanding evidence until we can poll.
+                self.resume_excess = max(self.resume_excess, FEED.stretch / 48)
+                FEED.stretch = 0
             amp("setPlayerCmd:pause", timeout=2)
             self.report(left + self.hold)
             self.stale = False
@@ -888,13 +922,22 @@ class Servo:
         with self.lock:
             if not FEED.idle:
                 return
+            tail = FEED.tail_ms()
             FEED.idle = False  # first: what the stream sends from here on is wanted
             try:
-                time.sleep(self.hold / 1000)
+                # The usual hold assumes ~100 ms of Brave audio arrived while paused.
+                # Any extra is already in the buffer. A sound-triggered wake also has
+                # to open a fresh HTTPS connection, so resume it immediately.
+                hold = max(0, self.hold - max(0, tail - NORMAL_TAIL)) if tail < PAUSE_TAIL else 0
+                time.sleep(hold / 1000)
                 amp("setPlayerCmd:resume", timeout=2)
             except Exception:
                 FEED.idle = True
                 raise
+            queued = FEED.tail_ms()
+            print(f"resume: tail {tail:.0f} ms, hold {hold:.0f} ms, sent through resume {queued:.0f} ms",
+                  file=sys.stderr)
+            self.resume_excess += max(0, queued - NORMAL_TAIL - PAUSE_LOSS)
             self.settle = time.monotonic() + RESUME_SETTLE
             if self.stale:  # seeked while paused: what the amp holds is from before
                 threading.Thread(target=self.mute_for, args=(self.reported,), daemon=True).start()
@@ -946,6 +989,7 @@ class Servo:
                 FEED.idle = False
             amp("setPlayerCmd:resume", timeout=2)
             self.stale = False
+            self.resume_excess = 0
             self.settle = time.monotonic() + 1
         self.mute_for(get_delay())
 
@@ -969,8 +1013,21 @@ class Servo:
             self.conn = FEED.conn
             self.report(DELAY_START)
             self.settle = time.monotonic() + 1.5
-            self.cut = False      # the start's hard cut not made yet
+            self.resume_excess = 0
+            self.started = False
+            self.next_summary = self.rebases = 0
             self.base = 0         # ms the amp's curpos jumped since, all told
+            self.stalls = FEED.stalls
+        read_at = FEED.read_at
+        if read_at is not None and time.monotonic() * 1000 - read_at > STALL:
+            self.window.clear()  # stalled now: the amp running dry would look like a curpos jump
+            self.last = None
+            return
+        if FEED.stalls != self.stalls:
+            self.stalls = FEED.stalls
+            print("sync: the capture stalled, measuring anew", file=sys.stderr)
+            self.settle = max(self.settle, time.monotonic() + 1.5)
+            self.started = False
         if FEED.idle and time.monotonic() - self.paused_at > PAUSE_MAX:
             self.flush()
         sane = 0 <= ahead <= 6000
@@ -986,6 +1043,14 @@ class Servo:
             return
         self.lost = 0
         if FEED.idle or FEED.lead is None:
+            return
+        # A whole pause/resume can fit between polls. Neither the old position
+        # envelope nor the jump detector is valid across that discontinuity.
+        if self.window_start < self.settle:
+            self.window.clear()
+            self.last = None
+            self.window_start = self.settle
+        if asked < self.settle:
             return
         self.window.append(burst)
         if len(self.window) < 4:
@@ -1003,27 +1068,41 @@ class Servo:
             print(f"amp position jumped {delay - last:+.0f} ms: not a delay change", file=sys.stderr)
             self.base += delay - last
             self.last = delay = last
-        target = get_delay()
-        if abs(delay - target) >= STRETCH_MAX:
-            if self.cut:
-                # Only the start is cut. Cut again later, every 30 s for 3 hours (1 Dec), the
-                # amp held 560-650 ms while this read ~1400: each cut ran it dry, a gap and a
-                # click. Nor restart the stream: curpos runs on across it.
-                print(f"delay {delay:.0f} ms off a running stream: measure rebased", file=sys.stderr)
-                self.base += delay - self.reported
-                self.last = None
-                return
-            self.cut = True
-            print(f"delay {delay:.0f} ms, correcting to {target}", file=sys.stderr)
-            with FEED.lock:
-                FEED.adjust += round((delay - target) * 48)
-                FEED.stretch = 0
-            self.window.clear()
-            self.last = None
-            self.settle = time.monotonic() + 3
+        if not self.started:
+            # After a stall the player still goes by what was reported to it.
+            target = get_delay() if self.reported == DELAY_START else self.reported
             self.report(target)
-            return
+            self.started = True
+            if abs(delay - target) >= STRETCH_MAX:
+                print(f"delay {delay:.0f} ms, correcting to {target}", file=sys.stderr)
+                with FEED.lock:
+                    FEED.adjust += round((delay - target) * 48)
+                    FEED.stretch = 0
+                self.window.clear()
+                self.last = None
+                self.resume_excess = 0
+                self.settle = time.monotonic() + 3
+                return
+
+        # Mid-play Brave still uses the reported value, even if the user
+        # requested a new target for the next pause.
         off = delay - self.reported
+        with FEED.lock:
+            evidence = max(self.resume_excess, FEED.stretch / 48)
+        self.resume_excess = 0
+        # Never hard-cut a running stream. A slow resume can queue hundreds of
+        # ms, but curpos alone can also jump that far without any audible change.
+        if abs(off) >= STRETCH_MAX and abs(off - evidence) > PAUSE_TAIL:
+            self.rebases += 1
+            print(f"sync: uncertain delay {delay:.0f} ms, queued excess {evidence:.0f} ms, "
+                  f"rebasing by {off:+.0f} ms (count {self.rebases})", file=sys.stderr)
+            self.base += off
+            self.last = None
+            return
+        if asked >= self.next_summary:
+            print(f"sync: estimated {delay:.0f} ms, target {self.reported:.0f} ms, "
+                  f"error {off:+.0f} ms, rebases {self.rebases}", file=sys.stderr)
+            self.next_summary = asked + 60
         with FEED.lock:
             if FEED.stretch:  # aim the stretch under way at what is left of it
                 FEED.stretch = round(off * 48) if abs(off) >= 2 else 0

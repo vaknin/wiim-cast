@@ -13,10 +13,5 @@ link() {  # link <target in repo> <place>
   echo "$2 -> $1"
 }
 
-for f in "$here"/bin/*; do
-  link "$f" "$HOME/.local/bin/$(basename "$f")"
-done
-for d in "$here"/plugins/*; do
-  link "$d" "$HOME/.config/omarchy/plugins/$(basename "$d")"
-done
-link "$here/wireplumber/no-bluez-midi.conf" "$HOME/.config/wireplumber/wireplumber.conf.d/no-bluez-midi.conf"
+link "$here/bin/wiim-cast" "$HOME/.local/bin/wiim-cast"
+link "$here/plugins/kivan.sound" "$HOME/.config/omarchy/plugins/kivan.sound"

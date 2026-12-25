@@ -1,55 +1,36 @@
-# fp10-wiim
+<div align="center">
 
-A Roland FP-10 digital piano, a WiiM Amp Pro and an [Omarchy](https://omarchy.org) laptop,
-run as one sound system, entirely over the local network and Bluetooth (no WiiM Home app):
+# wiim-cast
 
-- **`wiim-cast`** sends the laptop's sound where you pick: the laptop's speakers, the WiiM over
-  Wi-Fi (a PipeWire sink streamed to the amp, with its delay held at ~0.7 s), AirPods, or
-  **piano mode**: the amp on Line In at a fixed gain, so the FP-10's own knob is the volume.
-- **`piano-play`** has the FP-10 itself play MIDI pieces over Bluetooth MIDI, heard through
-  the amp. It searches a classical library (piano-midi.de, ~340 pieces), plays
-  with live pause and tempo (10-300 %), and has a radio: when a piece ends, a similar one
-  follows, mostly by the same composer.
-- Two Omarchy shell plugins: **`kivan.sound`**, the sound picker (hold Super+Shift, tap R,
-  let go), and **`kivan.pianoplay`**, the piano player (Super+Shift+P).
+**Your laptop's sound on a WiiM amp, in lip sync.**
 
-Each script's docstring is its full design: how the stream, the delay, the modes, the MIDI
-player and the radio work, and why.
+<img src="docs/screenshot.png" width="359" alt="The sound picker: Laptop, WiiM over Wi-Fi (playing now), AirPods Pro and Piano">
 
-## Why play MIDI on the piano rather than the laptop
+Pick where the sound goes: laptop, WiiM, AirPods or piano.<br>
+wiim-cast streams it to the amp over your own Wi-Fi<br>
+and has the browser hold the picture back to match.
 
-Your hands and the MIDI go through the same instrument and the same Line In: slow a piece
-down and play along, or play one hand while it plays the other. For listening alone, a good
-software piano on the laptop would sound as good.
+YouTube on the big speakers, with lips and voices together.
 
-## Hardware this assumes
+## Install with an agent
 
-- WiiM Amp Pro on a fixed LAN address (`AMP_IP` in `bin/wiim-cast`), its Line In fed from the
-  FP-10's headphone out.
-- Roland FP-10, paired and trusted over Bluetooth (`PIANO` in `bin/piano-play`). Its
-  Auto Off (default 30 min) switches it off mid-listening: set it to Disabled on the piano.
-- AirPods (`EARBUDS` in `bin/wiim-cast`), optional.
+Paste this into your AI coding agent (Claude Code, Codex, Cursor…):
 
-Change those constants for your own devices.
-
-## Install
-
-```sh
-./install.sh            # links bin/, plugins/ and the WirePlumber override into place
-piano-play index        # builds the library (~1 min; downloads piano-midi.de once)
+```text
+Install wiim-cast on this Omarchy laptop by following
+https://raw.githubusercontent.com/vaknin/wiim-cast/main/AGENT-INSTALL.md
+Ask me before any command that needs sudo.
 ```
 
-`piano-play index` fetches piano-midi.de (CC BY-SA, Bernd Krueger) and adds any `.mid` files
-under `~/Music/midi`. The library itself is not in this repo.
+Works on [Omarchy](https://omarchy.org) with a WiiM Amp Pro.<br>
+Prefer doing it yourself? The same steps are in [AGENT-INSTALL.md](AGENT-INSTALL.md).
 
-Then add the binds in `hypr/bindings.lua` to `~/.config/hypr/bindings.lua`, and the two
-plugins to `plugins` in `~/.config/omarchy/shell.json`.
+## How it works
 
-`wireplumber/no-bluez-midi.conf` turns off PipeWire's Bluetooth MIDI monitor: it races
-bluetoothd for the piano and swallows the notes. bluetoothd's own MIDI plugin serves it.
+Hold **Super+Shift** and tap **R** to open the picker.<br>
+Keep tapping **R** to move down to **WiiM over Wi-Fi**.<br>
+Let go, and the sound moves to the amp.
 
-Needs: Python 3 with numpy and PyGObject, PipeWire, BlueZ, alsa-utils, Omarchy's shell.
+<sub>MIT License. Not affiliated with WiiM or Linkplay.</sub>
 
-## License
-
-MIT
+</div>
